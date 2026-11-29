@@ -9,12 +9,15 @@ import time
 import inspect
 import numpy as np
 from datetime import datetime
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from server import (
     SUITE_REGISTRY,
     HEADER_FMT,
     HEADER_SIZE,
     MSG_CLIENT_HELLO,
     MSG_SERVER_HELLO,
+    MSG_APP_DATA,
+    AEAD_AAD,
     HOST,
     PORT,
     compute_parallel_metrics,
@@ -87,6 +90,8 @@ def store_client_keys(
     t_keygen_ms: float,
     t_decap_ms: float,
     rtt_ms: float,
+    aead_rtt_ms: float,
+    aead_verified: bool,
     precalc: dict,
     post_metrics: dict,
 ):
@@ -109,6 +114,11 @@ def store_client_keys(
             "client_crypto_cpu_ms": round(crypto_cpu_ms, 4),
             "network_and_server_wait_ms": round(network_wait_ms, 4),
             "total_handshake_rtt_ms": round(rtt_ms, 4),
+            "aead_app_rtt_ms": round(aead_rtt_ms, 4),
+        },
+        "aead_tunnel": {
+            "cipher": "AES-256-GCM",
+            "verified": aead_verified,
         },
         "parallel_precalc": precalc,
         "parallel_telemetry": post_metrics,
@@ -162,7 +172,23 @@ async def execute_handshake(suite_id: int):
     t_decap_ms = (time.perf_counter_ns() - t1) / 1e6
     total_rtt_ms = (time.perf_counter_ns() - t_start) / 1e6
 
-    # 4. Compute full NIST/MTU telemetry & store session JSON
+    # 4. Live AES-256-GCM Encrypted Application Data Exchange
+    t_aead_start = time.perf_counter_ns()
+    aead = AESGCM(shared_secret[:32])
+    payload = f"ORCA-LIVE-DATA | Suite={suite_name} | TS={int(time.time())}".encode("utf-8")
+    cli_nonce = os.urandom(12)
+    cli_ct = aead.encrypt(cli_nonce, payload, AEAD_AAD)
+    await send_frame(writer, MSG_APP_DATA, suite_id, cli_nonce + cli_ct)
+
+    ack_type, ack_suite_id, ack_frame = await recv_frame(reader)
+    if ack_type != MSG_APP_DATA or ack_suite_id != suite_id:
+        raise RuntimeError(f"Unexpected AEAD response frame type: {ack_type}")
+
+    srv_nonce, srv_ct = ack_frame[:12], ack_frame[12:]
+    ack_plaintext = aead.decrypt(srv_nonce, srv_ct, AEAD_AAD)
+    aead_rtt_ms = (time.perf_counter_ns() - t_aead_start) / 1e6
+
+    # 5. Compute full NIST/MTU telemetry & store session JSON
     post_metrics = await loop.run_in_executor(
         None, compute_parallel_metrics, sock, len(pk), len(ciphertext), shared_secret, ciphertext
     )
@@ -176,13 +202,16 @@ async def execute_handshake(suite_id: int):
         t_keygen_ms,
         t_decap_ms,
         total_rtt_ms,
+        aead_rtt_ms,
+        True,
         precalc,
         post_metrics,
     )
 
     nist = post_metrics["nist_sp800_22"]
     print(f"  [2] ServerHello Recv| CT: {len(ciphertext)}B | Decap: {t_decap_ms:.3f} ms | Total RTT: {total_rtt_ms:.3f} ms")
-    print(f"  [3] NIST Entropy    | Monobit p={nist['monobit_p_value']} | Runs p={nist['runs_p_value']} | Shannon={nist['payload_shannon_entropy_bpb']} bpb")
+    print(f"  [3] AES-256-GCM ACK | {ack_plaintext.decode('utf-8')} ({aead_rtt_ms:.3f} ms)")
+    print(f"  [4] NIST Entropy    | Monobit p={nist['monobit_p_value']} | Runs p={nist['runs_p_value']} | Shannon={nist['payload_shannon_entropy_bpb']} bpb")
     print(f"  [OK] Shared Secret  : {shared_secret.hex()[:32]}...")
     print(f"  [SAVED] {saved_path}")
 

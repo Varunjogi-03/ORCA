@@ -9,6 +9,12 @@ import inspect
 import numpy as np
 from datetime import datetime
 import kem_modules
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+MSG_CLIENT_HELLO = 0x01
+MSG_SERVER_HELLO = 0x02
+MSG_APP_DATA = 0x03
+AEAD_AAD = b"ORCA-TLS13-AAD"
 
 HOST = "127.0.0.1"
 PORT = 9443
@@ -173,7 +179,15 @@ async def parallel_server_task(
 
 
 def store_server_keys(
-    session_id: str, suite_name: str, client_pk: bytes, ct: bytes, ss: bytes, t_encap_ms: float, metrics: dict
+    session_id: str,
+    suite_name: str,
+    client_pk: bytes,
+    ct: bytes,
+    ss: bytes,
+    t_encap_ms: float,
+    metrics: dict,
+    aead_verified: bool,
+    app_bytes_rx: int,
 ):
     os.makedirs(STORAGE_DIR, exist_ok=True)
     data = {
@@ -185,6 +199,11 @@ def store_server_keys(
         "ct_bytes": len(ct),
         "shared_secret_bytes": len(ss),
         "encap_time_ms": round(t_encap_ms, 4),
+        "aead_tunnel": {
+            "cipher": "AES-256-GCM",
+            "verified": aead_verified,
+            "client_payload_bytes": app_bytes_rx,
+        },
         "parallel_telemetry": metrics,
         "client_public_key_hex": client_pk.hex(),
         "ciphertext_hex": ct.hex(),
@@ -216,15 +235,42 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         ciphertext, shared_secret = await loop.run_in_executor(None, run_encap, kem_instance, client_pk)
         t_encap_ms = (time.perf_counter_ns() - t0) / 1e6
 
-        # Run ServerHello transmission AND parallel project calculations at the exact same time
+        # Run ServerHello transmission AND parallel project calculations concurrently
         send_coro = send_frame(writer, MSG_SERVER_HELLO, suite_id, ciphertext)
         calc_coro = parallel_server_task(
             loop, sock, session_id, suite_name, len(client_pk), len(ciphertext), shared_secret, ciphertext
         )
         _, metrics = await asyncio.gather(send_coro, calc_coro)
 
+        # Receive and verify live AES-256-GCM encrypted application payload
+        aead = AESGCM(shared_secret[:32])
+        app_type, app_suite_id, enc_frame = await recv_frame(reader)
+        if app_type != MSG_APP_DATA or app_suite_id != suite_id:
+            raise RuntimeError(f"Expected MSG_APP_DATA (0x03), got {app_type}")
+
+        client_nonce, client_ct = enc_frame[:12], enc_frame[12:]
+        plaintext = aead.decrypt(client_nonce, client_ct, AEAD_AAD)
+        print(f"  [<-] AES-256-GCM AppData ({len(plaintext)}B): {plaintext.decode('utf-8', errors='replace')}")
+
+        # Send encrypted Server ACK back over the same live socket
+        ack_msg = f"SERVER-ACK [{suite_name}]: Verified {len(plaintext)}B payload".encode("utf-8")
+        srv_nonce = os.urandom(12)
+        srv_ct = aead.encrypt(srv_nonce, ack_msg, AEAD_AAD)
+        await send_frame(writer, MSG_APP_DATA, suite_id, srv_nonce + srv_ct)
+        print(f"  [->] AES-256-GCM ACK Sent ({len(srv_ct)}B)")
+
         saved_path = await loop.run_in_executor(
-            None, store_server_keys, session_id, suite_name, client_pk, ciphertext, shared_secret, t_encap_ms, metrics
+            None,
+            store_server_keys,
+            session_id,
+            suite_name,
+            client_pk,
+            ciphertext,
+            shared_secret,
+            t_encap_ms,
+            metrics,
+            True,
+            len(plaintext),
         )
 
         print(f"  [->] ServerHello | CT: {len(ciphertext)}B | Encap: {t_encap_ms:.3f} ms")
