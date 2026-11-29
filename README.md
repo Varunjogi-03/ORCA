@@ -1,4 +1,4 @@
-# ORCA: Post-Quantum Cryptography Benchmark Suite 
+# ORCA: Post-Quantum Cryptography Benchmark Suite
 
 ORCA is a research and demonstration project for comparing classical, post-quantum, and hybrid key-encapsulation mechanisms (KEMs). It includes local cryptographic demonstrations, a framed TCP client/server, a Streamlit dashboard, and command-line benchmark utilities.
 
@@ -123,3 +123,5 @@ The GUI starts its own server on `127.0.0.1:8443`; do not start the root-level `
 The `orca-main` protocol sends a KEM public key and ciphertext in custom length-prefixed frames. It derives KEM shared secrets and demonstrates AES-256-GCM in the dashboard’s local demo, but the live TCP protocol does not use that key to encrypt application payloads. The root prototype derives a combined 32-byte key using HKDF-SHA256 but also does not implement an authenticated encrypted application-data channel. Neither protocol authenticates peers or should be exposed to untrusted networks or used to protect real application traffic.
 
 The “NIST SP 800-22” views are limited statistical checks/visualizations over generated data; they are not a formal certification of a cryptographic implementation or random-number generator.
+
+
